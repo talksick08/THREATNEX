@@ -260,15 +260,15 @@
 
     <!-- Tab switcher -->
     <div class="auth-tabs" role="tablist">
-      <button type="button" class="tab-btn active" id="tab-login" role="tab" aria-selected="true" onclick="switchTab('login')">Sign In</button>
-      <button type="button" class="tab-btn" id="tab-register" role="tab" aria-selected="false" onclick="switchTab('register')">Register Analyst</button>
+      <button type="button" class="tab-btn active" id="tab-login" role="tab" aria-selected="true">Sign In</button>
+      <button type="button" class="tab-btn" id="tab-register" role="tab" aria-selected="false">Register Analyst</button>
     </div>
 
     <!-- Status Message -->
     <div id="statusMsg" class="status-msg" role="alert"></div>
 
     <!-- 1. SIGN IN FORM -->
-    <form class="auth-form active" id="loginForm" onsubmit="handleLogin(event)">
+    <form class="auth-form active" id="loginForm" novalidate>
       <div class="form-group">
         <label class="form-label" for="login-username">Username</label>
         <input type="text" id="login-username" class="form-input" placeholder="Enter username" autocomplete="username" required autofocus />
@@ -281,10 +281,10 @@
     </form>
 
     <!-- 2. REGISTRATION FORM -->
-    <form class="auth-form" id="registerForm" onsubmit="handleRegister(event)">
+    <form class="auth-form" id="registerForm" novalidate>
       <div class="form-group">
         <label class="form-label" for="reg-username">Username <span style="font-size: 10px; color: var(--muted);">(3-30 characters)</span></label>
-        <input type="text" id="reg-username" class="form-input" placeholder="e.g. analyst_john" autocomplete="username" required pattern="^[a-zA-Z0-9_\-\.]{3,30}$" title="3-30 alphanumeric characters, dots, underscores or hyphens" />
+        <input type="text" id="reg-username" class="form-input" placeholder="e.g. analyst_john" autocomplete="username" required />
       </div>
       <div class="form-group">
         <label class="form-label" for="reg-display-name">Display Name <span style="font-size: 10px; color: var(--muted);">(Optional)</span></label>
@@ -308,9 +308,11 @@
 
   <script>
     let activeTab = 'login';
+    const USERNAME_REGEX = /^[a-zA-Z0-9_.\-]{3,30}$/;
 
     function setStatus(msg, type) {
       const el = document.getElementById('statusMsg');
+      if (!el) return;
       if (!msg) {
         el.className = 'status-msg';
         el.textContent = '';
@@ -338,7 +340,7 @@
         tabReg.setAttribute('aria-selected', 'false');
         formLogin.classList.add('active');
         formReg.classList.remove('active');
-        document.getElementById('login-username').focus();
+        document.getElementById('login-username')?.focus();
       } else {
         tabReg.classList.add('active');
         tabReg.setAttribute('aria-selected', 'true');
@@ -346,7 +348,7 @@
         tabLogin.setAttribute('aria-selected', 'false');
         formReg.classList.add('active');
         formLogin.classList.remove('active');
-        document.getElementById('reg-username').focus();
+        document.getElementById('reg-username')?.focus();
       }
     }
 
@@ -355,14 +357,43 @@
         const resp = await fetch('/api/csrf-token', { credentials: 'same-origin', cache: 'no-store' });
         if (resp.ok) {
           const data = await resp.json();
-          return data.csrf_token;
+          return data.csrf_token || '';
         }
       } catch (e) {}
-      return null;
+      return '';
+    }
+
+    async function postWithCsrf(url, payload) {
+      let token = await getCsrfToken();
+      let resp = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': token
+        },
+        body: JSON.stringify({ ...payload, csrf_token: token })
+      });
+
+      let result = await resp.json().catch(() => ({}));
+      if (resp.status === 400 && String(result.error || '').toLowerCase().includes('csrf')) {
+        token = await getCsrfToken();
+        resp = await fetch(url, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': token
+          },
+          body: JSON.stringify({ ...payload, csrf_token: token })
+        });
+        result = await resp.json().catch(() => ({}));
+      }
+      return { resp, result };
     }
 
     async function handleLogin(e) {
-      e.preventDefault();
+      if (e) e.preventDefault();
       setStatus('', '');
 
       const username = document.getElementById('login-username').value.trim();
@@ -378,21 +409,10 @@
       btn.textContent = 'Authenticating...';
 
       try {
-        const token = await getCsrfToken();
-        const resp = await fetch('/login', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-CSRF-Token': token || ''
-          },
-          body: JSON.stringify({ username, password })
-        });
-
-        const result = await resp.json().catch(() => ({}));
+        const { resp, result } = await postWithCsrf('/login', { username, password });
         if (resp.ok && result.success) {
           setStatus('Authentication successful. Redirecting to SOC Console...', 'success');
-          setTimeout(() => { window.location.href = '/'; }, 400);
+          setTimeout(() => { window.location.href = '/'; }, 350);
         } else {
           setStatus(result.error || 'Invalid username or password.', 'error');
         }
@@ -405,7 +425,7 @@
     }
 
     async function handleRegister(e) {
-      e.preventDefault();
+      if (e) e.preventDefault();
       setStatus('', '');
 
       const username = document.getElementById('reg-username').value.trim();
@@ -419,13 +439,21 @@
         return;
       }
 
+      if (!USERNAME_REGEX.test(username)) {
+        setStatus('Username must be 3-30 characters using letters, numbers, underscores (_), hyphens (-), or dots (.).', 'error');
+        document.getElementById('reg-username')?.focus();
+        return;
+      }
+
       if (password.length < 6) {
         setStatus('Password must be at least 6 characters long.', 'error');
+        document.getElementById('reg-password')?.focus();
         return;
       }
 
       if (password !== confirmPassword) {
         setStatus('Passwords do not match. Please verify your password.', 'error');
+        document.getElementById('reg-confirm-password')?.focus();
         return;
       }
 
@@ -433,26 +461,17 @@
       btn.textContent = 'Creating Account...';
 
       try {
-        const token = await getCsrfToken();
-        const resp = await fetch('/register', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-CSRF-Token': token || ''
-          },
-          body: JSON.stringify({
-            username: username,
-            display_name: displayName,
-            password: password,
-            confirm_password: confirmPassword
-          })
+        const { resp, result } = await postWithCsrf('/register', {
+          username: username,
+          display_name: displayName,
+          password: password,
+          confirm_password: confirmPassword
         });
 
-        const result = await resp.json().catch(() => ({}));
         if (resp.status === 201 || (resp.ok && result.success)) {
-          setStatus('Account registered successfully! Logging into Security Console...', 'success');
-          setTimeout(() => { window.location.href = '/'; }, 600);
+          const createdName = (result.user && result.user.username) || username;
+          setStatus(`Analyst account "${createdName}" created successfully! Logging into Security Console...`, 'success');
+          setTimeout(() => { window.location.href = '/'; }, 700);
         } else {
           setStatus(result.error || 'Registration failed. Check inputs.', 'error');
         }
@@ -464,10 +483,20 @@
       }
     }
 
-    // Auto-switch to register tab if URL contains #register
-    if (window.location.hash === '#register') {
-      switchTab('register');
-    }
+    window.switchTab = switchTab;
+    window.handleLogin = handleLogin;
+    window.handleRegister = handleRegister;
+
+    document.addEventListener('DOMContentLoaded', function () {
+      document.getElementById('tab-login')?.addEventListener('click', function () { switchTab('login'); });
+      document.getElementById('tab-register')?.addEventListener('click', function () { switchTab('register'); });
+      document.getElementById('loginForm')?.addEventListener('submit', handleLogin);
+      document.getElementById('registerForm')?.addEventListener('submit', handleRegister);
+
+      if (window.location.hash === '#register' || window.location.pathname === '/register') {
+        switchTab('register');
+      }
+    });
   </script>
 </body>
 </html>

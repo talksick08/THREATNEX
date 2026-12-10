@@ -41,17 +41,24 @@ CANDIDATE_MODEL_PATH = BASE_DIR / "model_candidate.joblib"
 app_secret = os.getenv('THREATNEX_SECRET_KEY') or os.getenv('SECRET_KEY')
 if not app_secret:
     secret_file = BASE_DIR / ".secret_key"
-    if secret_file.exists():
-        try:
-            app_secret = secret_file.read_text(encoding="utf-8").strip()
-        except Exception:
-            app_secret = None
+    tmp_secret_file = Path(tempfile.gettempdir()) / ".threatnex_secret_key"
+    for candidate_secret in (secret_file, tmp_secret_file):
+        if candidate_secret.exists():
+            try:
+                val = candidate_secret.read_text(encoding="utf-8").strip()
+                if val:
+                    app_secret = val
+                    break
+            except Exception:
+                pass
     if not app_secret:
         app_secret = secrets.token_hex(32)
-        try:
-            secret_file.write_text(app_secret, encoding="utf-8")
-        except Exception:
-            pass
+        for candidate_secret in (secret_file, tmp_secret_file):
+            try:
+                candidate_secret.write_text(app_secret, encoding="utf-8")
+                break
+            except Exception:
+                pass
 
 app = Flask(__name__, static_folder=str(STATIC_DIR))
 app.secret_key = app_secret
@@ -94,10 +101,16 @@ SIMULATION_WEIGHTS = {
 }
 
 
+def is_postgres_enabled():
+    """Return True if a PostgreSQL connection URL is configured."""
+    import db_adapter
+    db_url = db_adapter.get_database_url()
+    return bool(db_url and ("postgres" in db_url or "postgresql" in db_url))
+
+
 def get_connection():
     """Create a database connection supporting PostgreSQL in production and SQLite in development."""
-    db_url = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
-    if db_url and ("postgres" in db_url or "postgresql" in db_url):
+    if is_postgres_enabled():
         import db_adapter
         return db_adapter.get_connection()
     connection = sqlite3.connect(DB_PATH, timeout=15.0)
@@ -107,6 +120,13 @@ def get_connection():
 
 def init_db():
     """Create required tables when the application starts."""
+    if is_postgres_enabled():
+        import db_adapter
+        with get_connection() as connection:
+            db_adapter.init_db(connection)
+            db_adapter.ensure_database_indexes(connection)
+        return
+
     with get_connection() as connection:
         # Events table (existing)
         connection.execute(
@@ -154,19 +174,22 @@ def init_db():
         # Ensure settings_json column exists in users
         try:
             connection.execute("ALTER TABLE users ADD COLUMN settings_json TEXT DEFAULT '{}'")
-        except sqlite3.OperationalError:
+        except Exception:
             pass
 
         # Performance indexes for fast querying, filtering, and dashboard stats
-        try:
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)")
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_events_src_ip ON events(src_ip)")
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_events_label ON events(label)")
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity)")
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_events_status ON events(investigation_status)")
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_saved_queries_user ON saved_queries(user_id)")
-        except sqlite3.OperationalError:
-            pass
+        for idx_stmt in [
+            "CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)",
+            "CREATE INDEX IF NOT EXISTS idx_events_src_ip ON events(src_ip)",
+            "CREATE INDEX IF NOT EXISTS idx_events_label ON events(label)",
+            "CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity)",
+            "CREATE INDEX IF NOT EXISTS idx_events_status ON events(investigation_status)",
+            "CREATE INDEX IF NOT EXISTS idx_saved_queries_user ON saved_queries(user_id)"
+        ]:
+            try:
+                connection.execute(idx_stmt)
+            except Exception:
+                pass
 
 
 def load_metrics():
@@ -254,11 +277,14 @@ def ensure_database_indexes():
 def restore_seed_database_if_needed():
     """
     Restore SQLite database from compressed Base64 environment variable chunks on cold start.
-    Executes only if the active database has zero events (uninitialized or temporary users-only DB).
+    Executes only when SQLite is the active engine and the active database has zero events.
     Never overwrites a database containing existing event history.
     Merges any existing temporary users safely without overwriting passwords or roles.
     Reconstructs via an atomic temporary file with full SHA256 and SQLite integrity verification.
     """
+    if is_postgres_enabled():
+        return False
+
     target_path = Path(DB_PATH)
     existing_users = []
 
@@ -433,20 +459,166 @@ def restore_seed_database_if_needed():
         return False
 
 
+def seed_postgres_from_chunks_if_empty():
+    """
+    If PostgreSQL is active and both users and events tables are completely empty,
+    and all 9 verified THREATNEX_SEED_CHUNK_* environment variables are present,
+    populate the initial admin account and 222 baseline events once safely.
+    Never overwrites existing PostgreSQL users or events.
+    """
+    if not is_postgres_enabled():
+        return False
+
+    REQUIRED_CHUNKS = 9
+    chunks = []
+    for i in range(1, REQUIRED_CHUNKS + 1):
+        chunk = os.getenv(f"THREATNEX_SEED_CHUNK_{i}")
+        if not chunk or not chunk.strip():
+            return False
+        chunks.append(chunk.strip())
+
+    try:
+        with get_connection() as pg_conn:
+            u_cnt = pg_conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+            e_cnt = pg_conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()["c"]
+            if u_cnt > 0 or e_cnt > 0:
+                return False
+
+            import base64
+            import lzma
+            import gzip
+            import hashlib
+
+            raw_b64 = "".join(chunks)
+            compressed_bytes = base64.b64decode(raw_b64.encode("ascii"))
+            if compressed_bytes.startswith(b"\xfd7zXZ\x00"):
+                db_bytes = lzma.decompress(compressed_bytes)
+            elif compressed_bytes.startswith(b"\x1f\x8b"):
+                db_bytes = gzip.decompress(compressed_bytes)
+            else:
+                try:
+                    db_bytes = lzma.decompress(compressed_bytes)
+                except Exception:
+                    db_bytes = gzip.decompress(compressed_bytes)
+
+            EXPECTED_SEED_SHA256 = "6603ad356b882e5c9c27dc49a17741439b9db4be6bf49b12c9a974995dd4b118"
+            if hashlib.sha256(db_bytes).hexdigest().lower() != EXPECTED_SEED_SHA256:
+                raise ValueError("Seed SHA256 checksum mismatch for PostgreSQL import.")
+
+            tmp_sqlite = Path(tempfile.gettempdir()) / f"pg_seed_{secrets.token_hex(6)}.db"
+            try:
+                tmp_sqlite.write_bytes(db_bytes)
+                src = sqlite3.connect(str(tmp_sqlite))
+                src.row_factory = sqlite3.Row
+                try:
+                    status = src.execute("PRAGMA integrity_check").fetchone()
+                    if not status or status[0] != "ok":
+                        raise ValueError("Seed SQLite integrity_check failed.")
+                    users = src.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+                    events = src.execute("SELECT * FROM events ORDER BY id ASC").fetchall()
+                    saved = src.execute("SELECT * FROM saved_queries ORDER BY id ASC").fetchall()
+                finally:
+                    src.close()
+
+                for u in users:
+                    u_keys = u.keys()
+                    pg_conn.execute(
+                        """
+                        INSERT INTO users (id, username, password_hash, is_admin, theme, notify_severity, page_size, display_name, settings_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (
+                            u["id"],
+                            u["username"],
+                            u["password_hash"],
+                            u["is_admin"],
+                            u["theme"] or "dark",
+                            u["notify_severity"] or "critical",
+                            u["page_size"] or 20,
+                            u["display_name"] or u["username"],
+                            u["settings_json"] if "settings_json" in u_keys else "{}",
+                        ),
+                    )
+                for ev in events:
+                    ev_keys = ev.keys()
+                    pg_conn.execute(
+                        """
+                        INSERT INTO events (id, ts, src_ip, label, severity, confidence, features, investigation_status, analyst_notes, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (
+                            ev["id"],
+                            ev["ts"],
+                            ev["src_ip"],
+                            ev["label"],
+                            ev["severity"],
+                            ev["confidence"],
+                            ev["features"],
+                            ev["investigation_status"] if "investigation_status" in ev_keys else "new",
+                            ev["analyst_notes"] if "analyst_notes" in ev_keys else "",
+                            ev["updated_at"] if "updated_at" in ev_keys else None,
+                        ),
+                    )
+                for sq in saved:
+                    pg_conn.execute(
+                        """
+                        INSERT INTO saved_queries (id, user_id, name, query_params, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (sq["id"], sq["user_id"], sq["name"], sq["query_params"], sq["created_at"]),
+                    )
+                pg_conn.execute("SELECT setval('users_id_seq', COALESCE((SELECT MAX(id) FROM users), 1))")
+                pg_conn.execute("SELECT setval('events_id_seq', COALESCE((SELECT MAX(id) FROM events), 1))")
+                pg_conn.execute("SELECT setval('saved_queries_id_seq', COALESCE((SELECT MAX(id) FROM saved_queries), 1))")
+                app.logger.info(f"PostgreSQL database seeded from verified backup ({len(users)} users, {len(events)} events).")
+                return True
+            finally:
+                try:
+                    if tmp_sqlite.exists():
+                        tmp_sqlite.unlink()
+                except Exception:
+                    pass
+    except Exception as e:
+        app.logger.warning(f"PostgreSQL initial seed skipped or failed: {e}")
+        return False
+
+
+_db_initialized = False
+
+
+def initialize_database_safely():
+    """Initialize schema, columns, indexes, and initial seed data idempotently."""
+    global _db_initialized
+    if is_postgres_enabled():
+        init_db()
+        seed_postgres_from_chunks_if_empty()
+    else:
+        restore_seed_database_if_needed()
+        init_db()
+        ensure_user_columns()
+        ensure_event_columns()
+        ensure_database_indexes()
+    _db_initialized = True
+
+
 model = load_model()
 candidate_model = load_candidate_model()
 try:
-    restore_seed_database_if_needed()
-    init_db()
-    # Ensure user and event profile columns exist (idempotent migration)
-    ensure_user_columns()
-    ensure_event_columns()
-    ensure_database_indexes()
+    initialize_database_safely()
 except Exception as e:
     app.logger.warning(f"Database initialization deferred/warning: {e}")
 
+
 @app.before_request
 def ensure_csrf_token():
+    if not _db_initialized:
+        try:
+            initialize_database_safely()
+        except Exception as e:
+            app.logger.warning(f"Deferred database initialization failed: {e}")
     if 'csrf_token' not in session:
         session['csrf_token'] = secrets.token_hex(16)
 
@@ -1293,30 +1465,61 @@ def reset():
 
 # ----- Authentication routes -----
 
+def _no_cache_json(payload, status_code=200):
+    """Return JSON response with strict no-store cache headers for auth/CSRF endpoints."""
+    resp = jsonify(payload)
+    resp.status_code = status_code
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+    resp.headers['Pragma'] = 'no-cache'
+    resp.headers['Expires'] = '0'
+    return resp
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     """Render login page (GET) or process credentials (POST)."""
     if request.method == 'GET':
-        return send_from_directory(STATIC_DIR, 'login.html')
+        resp = send_from_directory(STATIC_DIR, 'login.html')
+        resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+        return resp
     # POST expects JSON {"username":..., "password":...}
     try:
         validate_csrf()
         data = request.get_json(silent=True) or {}
-        username = data.get('username', '').strip()
-        password = data.get('password', '')
+        username = str(data.get('username', '')).strip()
+        password = str(data.get('password', ''))
         if not username or not password:
-            return jsonify({"error": "Username and password required."}), 400
+            return _no_cache_json({"error": "Username and password required."}, 400)
         with get_connection() as conn:
-            row = conn.execute('SELECT id, password_hash FROM users WHERE username = ?', (username,)).fetchone()
-            if row and check_password_hash(row['password_hash'], password):
-                session['user_id'] = row['id']
-                return jsonify({"success": True}), 200
-        return jsonify({"error": "Invalid credentials."}), 401
+            rows = conn.execute(
+                '''SELECT id, username, password_hash, is_admin
+                   FROM users
+                   WHERE LOWER(username) = LOWER(?)
+                   ORDER BY CASE WHEN username = ? THEN 0 ELSE 1 END, id ASC''',
+                (username, username)
+            ).fetchall()
+            matched_row = None
+            for row in rows:
+                if row['password_hash'] and check_password_hash(row['password_hash'], password):
+                    matched_row = row
+                    break
+            if matched_row:
+                session['user_id'] = matched_row['id']
+                session.permanent = True
+                return _no_cache_json({
+                    "success": True,
+                    "user": {
+                        "id": matched_row['id'],
+                        "username": matched_row['username'],
+                        "is_admin": bool(matched_row['is_admin'])
+                    }
+                }, 200)
+        return _no_cache_json({"error": "Invalid credentials."}, 401)
     except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+        return _no_cache_json({"error": str(e)}, 400)
     except Exception:
         app.logger.exception('Login failed')
-        return jsonify({"error": 'Login error.'}), 500
+        return _no_cache_json({"error": 'Login error.'}, 500)
 
 
 @app.route('/register', methods=['GET', 'POST'])
@@ -1324,7 +1527,9 @@ def login():
 def register():
     """Register a new user account with secure password hashing and CSRF validation."""
     if request.method == 'GET':
-        return send_from_directory(STATIC_DIR, 'login.html')
+        resp = send_from_directory(STATIC_DIR, 'login.html')
+        resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+        return resp
 
     try:
         validate_csrf()
@@ -1335,21 +1540,21 @@ def register():
         display_name = str(data.get('display_name', '')).strip() or username
 
         if not username or not password:
-            return jsonify({"error": "Username and password required."}), 400
+            return _no_cache_json({"error": "Username and password required."}, 400)
 
         if not re.match(r'^[a-zA-Z0-9_\-\.]{3,30}$', username):
-            return jsonify({"error": "Username must be 3-30 alphanumeric characters."}), 400
+            return _no_cache_json({"error": "Username must be 3-30 characters (letters, numbers, _, -, .)."}, 400)
 
         if len(password) < 6:
-            return jsonify({"error": "Password must be at least 6 characters."}), 400
+            return _no_cache_json({"error": "Password must be at least 6 characters."}, 400)
 
-        if confirm_password and confirm_password != password:
-            return jsonify({"error": "Passwords do not match."}), 400
+        if 'confirm_password' in data and confirm_password != password:
+            return _no_cache_json({"error": "Passwords do not match."}, 400)
 
         with get_connection() as conn:
             existing = conn.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone()
             if existing:
-                return jsonify({"error": "Username is already registered."}), 409
+                return _no_cache_json({"error": "Username is already registered."}, 409)
 
             # Public registration strictly assigns standard user role (is_admin = 0)
             is_admin = 0
@@ -1366,9 +1571,10 @@ def register():
             new_id = cursor.lastrowid
             conn.commit()
 
-            # Establish authenticated session upon successful registration
+            # Establish authenticated persistent session upon successful registration
             session['user_id'] = new_id
-            return jsonify({
+            session.permanent = True
+            return _no_cache_json({
                 "success": True,
                 "message": "Account created successfully.",
                 "user": {
@@ -1377,12 +1583,15 @@ def register():
                     "display_name": display_name,
                     "is_admin": False
                 }
-            }), 201
+            }, 201)
     except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    except Exception:
+        return _no_cache_json({"error": str(e)}, 400)
+    except Exception as exc:
+        err_lower = str(exc).lower()
+        if "unique" in err_lower or "duplicate" in err_lower:
+            return _no_cache_json({"error": "Username is already registered."}, 409)
         app.logger.exception("Registration failed")
-        return jsonify({"error": "Registration failed."}), 500
+        return _no_cache_json({"error": "Registration failed."}, 500)
 
 @app.route('/logout', methods=['POST'])
 @login_required
@@ -1391,9 +1600,9 @@ def logout():
     try:
         validate_csrf()
         session.clear()
-        return jsonify({"success": True}), 200
+        return _no_cache_json({"success": True}, 200)
     except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+        return _no_cache_json({"error": str(e)}, 400)
 
 DEFAULT_SETTINGS = {
     # 1. General
@@ -1982,11 +2191,13 @@ def get_system_info():
     """Return verified platform environment, framework versions, database diagnostics, and engine status."""
     import platform
     import sklearn
+    pg_active = is_postgres_enabled()
     db_size = 0
-    try:
-        db_size = os.path.getsize(DB_PATH)
-    except OSError:
-        pass
+    if not pg_active:
+        try:
+            db_size = os.path.getsize(DB_PATH)
+        except OSError:
+            pass
 
     with get_connection() as conn:
         total_events = conn.execute('SELECT COUNT(*) AS c FROM events').fetchone()['c']
@@ -2040,9 +2251,11 @@ def get_system_info():
         'flask_version': 'Flask 3.x (WSGI Server)',
         'sklearn_version': sklearn.__version__,
         'database': {
-            'status': 'Connected (SQLite3)',
+            'status': 'Connected (PostgreSQL Persistent)' if pg_active else ('Connected (SQLite3 Ephemeral /tmp)' if os.getenv('VERCEL') else 'Connected (SQLite3 Persistent)'),
+            'engine': 'postgresql' if pg_active else 'sqlite',
+            'persistent': True if (pg_active or not os.getenv('VERCEL')) else False,
             'size_bytes': db_size,
-            'size_formatted': f'{db_size / 1024:.1f} KB' if db_size < 1024*1024 else f'{db_size / (1024*1024):.2f} MB',
+            'size_formatted': 'Managed Cloud DB' if pg_active else (f'{db_size / 1024:.1f} KB' if db_size < 1024*1024 else f'{db_size / (1024*1024):.2f} MB'),
             'total_events': total_events,
             'total_users': total_users,
             'saved_queries': total_saved
@@ -2136,7 +2349,9 @@ def cleanup_data():
 @app.route('/api/csrf-token', methods=['GET'])
 def csrf_token_api():
     """Return the current session CSRF token."""
-    return jsonify({'csrf_token': session.get('csrf_token', '')})
+    if 'csrf_token' not in session:
+        session['csrf_token'] = secrets.token_hex(16)
+    return _no_cache_json({'csrf_token': session.get('csrf_token', '')}, 200)
 
 
 # ----- Investigation APIs -----
@@ -2669,12 +2884,14 @@ def setup_admin():
         return jsonify({'error': 'Password must be at least 6 characters.'}), 400
 
     hashed = generate_password_hash(password)
+    default_settings_json = json.dumps(DEFAULT_SETTINGS)
     with get_connection() as conn:
         conn.execute(
-            'INSERT INTO users (username, password_hash, is_admin) VALUES (?, ?, 1)',
-            (username, hashed)
+            """INSERT INTO users (username, password_hash, is_admin, theme, notify_severity, page_size, display_name, settings_json)
+               VALUES (?, ?, 1, 'dark', 'critical', 20, ?, ?)""",
+            (username, hashed, username, default_settings_json)
         )
-    return jsonify({'success': True, 'message': f'Admin user "{username}" created.'})
+    return _no_cache_json({'success': True, 'message': f'Admin user "{username}" created.'}, 200)
 
 
 # ----- User Info API -----
@@ -2695,23 +2912,25 @@ def current_user_info():
                         disp = s.get('display_name')
                 except Exception:
                     pass
-            return jsonify({
+            return _no_cache_json({
                 'id': row['id'],
                 'username': row['username'],
                 'display_name': disp or row['username'],
                 'is_admin': bool(row['is_admin'])
-            })
-    return jsonify({'error': 'User not found'}), 404
+            }, 200)
+    session.pop('user_id', None)
+    return _no_cache_json({'error': 'User not found'}, 404)
 
 
 @app.route('/healthz', methods=['GET'])
 def healthz():
     """
-    Unauthenticated liveness and readiness probe for cloud hosting platforms (e.g. Render).
-    Returns HTTP 200 only when application and SQLite database are operational.
+    Unauthenticated liveness and readiness probe for cloud hosting platforms.
+    Returns HTTP 200 only when application and database are operational.
     Does not expose sensitive credentials, hashes, or configuration.
     """
     db_ok = False
+    pg_active = is_postgres_enabled()
     try:
         with get_connection() as conn:
             conn.execute("SELECT 1").fetchone()
@@ -2726,13 +2945,16 @@ def healthz():
             "status": "healthy",
             "service": "threatnex-ai-ids",
             "database": "connected",
+            "engine": "postgresql" if pg_active else "sqlite",
+            "persistent": True if (pg_active or not os.getenv("VERCEL")) else False,
             "model": "ready" if model_ok else "degraded"
         }), 200
     else:
         return jsonify({
             "status": "unhealthy",
             "service": "threatnex-ai-ids",
-            "database": "disconnected"
+            "database": "disconnected",
+            "engine": "postgresql" if pg_active else "sqlite"
         }), 503
 
 

@@ -315,6 +315,9 @@ async function apiRequest(url, options = {}) {
   }
 
   if (!response.ok) {
+    if (response.status === 401) {
+      window.location.href = "/login";
+    }
     let message = `Request failed (${response.status})`;
 
     if (data && typeof data === "object") {

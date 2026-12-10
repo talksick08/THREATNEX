@@ -135,7 +135,7 @@ class PostgresCursorWrapper:
 
     def execute(self, sql: str, params: Optional[Union[Tuple, List, Dict]] = None) -> "PostgresCursorWrapper":
         pg_sql, pg_params = translate_sqlite_to_postgres(sql, params)
-        is_insert = pg_sql.upper().startswith("INSERT INTO")
+        is_insert = bool(re.match(r"INSERT\s+INTO\b", pg_sql, re.IGNORECASE))
 
         if pg_params is not None:
             self._cursor.execute(pg_sql, pg_params)
@@ -215,27 +215,39 @@ class PostgresConnectionWrapper:
         self._conn.rollback()
 
     def close(self):
-        self._conn.close()
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type is not None:
-            self.rollback()
-        else:
-            self.commit()
+        try:
+            if exc_type is not None:
+                self.rollback()
+            else:
+                self.commit()
+        finally:
+            self.close()
 
 
 def get_database_url() -> Optional[str]:
     """Retrieve production PostgreSQL connection URL from environment if configured."""
-    return (
-        os.getenv("NEON_TEST_DATABASE_URL")
-        or os.getenv("DATABASE_URL")
-        or os.getenv("POSTGRES_URL")
-        or os.getenv("POSTGRES_PRISMA_URL")
-        or os.getenv("POSTGRES_URL_NON_POOLING")
-    )
+    for key in (
+        "NEON_TEST_DATABASE_URL",
+        "DATABASE_URL",
+        "POSTGRES_URL",
+        "POSTGRES_PRISMA_URL",
+        "POSTGRES_URL_NON_POOLING",
+    ):
+        val = os.getenv(key)
+        if val and val.strip():
+            return val.strip()
+    return None
 
 
 def get_db_engine_name() -> str:
@@ -262,13 +274,18 @@ def get_connection(sqlite_path: Optional[Union[str, Path]] = None):
             import urllib.parse
             import pg8000.dbapi
             parsed = urllib.parse.urlparse(db_url)
+            user = urllib.parse.unquote(parsed.username) if parsed.username else None
+            password = urllib.parse.unquote(parsed.password) if parsed.password else None
+            database = urllib.parse.unquote(parsed.path.lstrip("/")) if parsed.path else ""
+            ssl_disabled = "sslmode=disable" in db_url.lower()
+            ssl_ctx = None if ssl_disabled else (True if ("sslmode=" in db_url.lower() or parsed.scheme.startswith("postgres")) else None)
             raw_conn = pg8000.dbapi.connect(
-                user=parsed.username,
-                password=parsed.password,
+                user=user,
+                password=password,
                 host=parsed.hostname,
                 port=parsed.port or 5432,
-                database=parsed.path.lstrip("/"),
-                ssl_context=True if "sslmode=require" in db_url or parsed.scheme.startswith("postgres") else None
+                database=database,
+                ssl_context=ssl_ctx,
             )
             return PostgresConnectionWrapper(raw_conn)
         except ImportError:
