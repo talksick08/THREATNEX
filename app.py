@@ -1486,10 +1486,11 @@ def login():
     try:
         validate_csrf()
         data = request.get_json(silent=True) or {}
-        username = str(data.get('username', '')).strip()
+        username = str(data.get('username', '')).strip().lower()
         password = str(data.get('password', ''))
         if not username or not password:
             return _no_cache_json({"error": "Username and password required."}, 400)
+        engine_label = "postgres" if is_postgres_enabled() else f"sqlite:{DB_PATH.name}"
         with get_connection() as conn:
             rows = conn.execute(
                 '''SELECT id, username, password_hash, is_admin
@@ -1498,6 +1499,9 @@ def login():
                    ORDER BY CASE WHEN username = ? THEN 0 ELSE 1 END, id ASC''',
                 (username, username)
             ).fetchall()
+            if not rows:
+                print(f"[AUTH][LOGIN] user not found (username={username!r}, db={engine_label})", flush=True)
+                return _no_cache_json({"error": "Invalid credentials."}, 401)
             matched_row = None
             for row in rows:
                 if row['password_hash'] and check_password_hash(row['password_hash'], password):
@@ -1506,6 +1510,7 @@ def login():
             if matched_row:
                 session['user_id'] = matched_row['id']
                 session.permanent = True
+                print(f"[AUTH][LOGIN] login succeeded (username={username!r}, db={engine_label})", flush=True)
                 return _no_cache_json({
                     "success": True,
                     "user": {
@@ -1514,6 +1519,7 @@ def login():
                         "is_admin": bool(matched_row['is_admin'])
                     }
                 }, 200)
+        print(f"[AUTH][LOGIN] password mismatch (username={username!r}, db={engine_label})", flush=True)
         return _no_cache_json({"error": "Invalid credentials."}, 401)
     except ValueError as e:
         return _no_cache_json({"error": str(e)}, 400)
@@ -1534,10 +1540,11 @@ def register():
     try:
         validate_csrf()
         data = request.get_json(silent=True) or {}
-        username = str(data.get('username', '')).strip()
+        raw_username = str(data.get('username', '')).strip()
+        username = raw_username.lower()
         password = str(data.get('password', ''))
         confirm_password = str(data.get('confirm_password', ''))
-        display_name = str(data.get('display_name', '')).strip() or username
+        display_name = str(data.get('display_name', '')).strip() or raw_username
 
         if not username or not password:
             return _no_cache_json({"error": "Username and password required."}, 400)
@@ -1574,6 +1581,8 @@ def register():
             # Establish authenticated persistent session upon successful registration
             session['user_id'] = new_id
             session.permanent = True
+            engine_label = "postgres" if is_postgres_enabled() else f"sqlite:{DB_PATH.name}"
+            print(f"[AUTH][REGISTER] user created (username={username!r}, id={new_id}, db={engine_label})", flush=True)
             return _no_cache_json({
                 "success": True,
                 "message": "Account created successfully.",

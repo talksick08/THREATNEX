@@ -396,7 +396,7 @@
       if (e) e.preventDefault();
       setStatus('', '');
 
-      const username = document.getElementById('login-username').value.trim();
+      const username = document.getElementById('login-username').value.trim().toLowerCase();
       const password = document.getElementById('login-password').value;
       const btn = document.getElementById('loginSubmitBtn');
 
@@ -428,8 +428,9 @@
       if (e) e.preventDefault();
       setStatus('', '');
 
-      const username = document.getElementById('reg-username').value.trim();
-      const displayName = document.getElementById('reg-display-name').value.trim();
+      const rawUsername = document.getElementById('reg-username').value.trim();
+      const username = rawUsername.toLowerCase();
+      const displayName = document.getElementById('reg-display-name').value.trim() || rawUsername;
       const password = document.getElementById('reg-password').value;
       const confirmPassword = document.getElementById('reg-confirm-password').value;
       const btn = document.getElementById('regSubmitBtn');
