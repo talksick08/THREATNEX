@@ -1,12 +1,16 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>THREATNEX Login — Authentication Portal</title>
+  <script src="/config.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,100..1000;1,9..40,100..1000&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
+  <link
+    href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,100..1000;1,9..40,100..1000&family=Space+Grotesk:wght@500;700&display=swap"
+    rel="stylesheet">
   <style>
     :root {
       --bg: #070c16;
@@ -24,7 +28,11 @@
       --heading: "Space Grotesk", sans-serif;
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
 
     body {
       min-height: 100vh;
@@ -80,7 +88,9 @@
       color: var(--text);
     }
 
-    .brand-title span { color: var(--cyan); }
+    .brand-title span {
+      color: var(--cyan);
+    }
 
     .brand-subtitle {
       font-size: 11px;
@@ -250,6 +260,7 @@
     }
   </style>
 </head>
+
 <body>
   <div class="auth-container">
     <div class="brand-header">
@@ -271,11 +282,13 @@
     <form class="auth-form active" id="loginForm" novalidate>
       <div class="form-group">
         <label class="form-label" for="login-username">Username</label>
-        <input type="text" id="login-username" class="form-input" placeholder="Enter username" autocomplete="username" required autofocus />
+        <input type="text" id="login-username" class="form-input" placeholder="Enter username" autocomplete="username"
+          required autofocus />
       </div>
       <div class="form-group">
         <label class="form-label" for="login-password">Password</label>
-        <input type="password" id="login-password" class="form-input" placeholder="••••••••" autocomplete="current-password" required />
+        <input type="password" id="login-password" class="form-input" placeholder="••••••••"
+          autocomplete="current-password" required />
       </div>
       <button type="submit" class="submit-btn" id="loginSubmitBtn">Access Security Console →</button>
     </form>
@@ -283,20 +296,27 @@
     <!-- 2. REGISTRATION FORM -->
     <form class="auth-form" id="registerForm" novalidate>
       <div class="form-group">
-        <label class="form-label" for="reg-username">Username <span style="font-size: 10px; color: var(--muted);">(3-30 characters)</span></label>
-        <input type="text" id="reg-username" class="form-input" placeholder="e.g. analyst_john" autocomplete="username" required />
+        <label class="form-label" for="reg-username">Username <span style="font-size: 10px; color: var(--muted);">(3-30
+            characters)</span></label>
+        <input type="text" id="reg-username" class="form-input" placeholder="e.g. analyst_john" autocomplete="username"
+          required />
       </div>
       <div class="form-group">
-        <label class="form-label" for="reg-display-name">Display Name <span style="font-size: 10px; color: var(--muted);">(Optional)</span></label>
-        <input type="text" id="reg-display-name" class="form-input" placeholder="e.g. John Doe (SOC Analyst)" autocomplete="name" maxlength="50" />
+        <label class="form-label" for="reg-display-name">Display Name <span
+            style="font-size: 10px; color: var(--muted);">(Optional)</span></label>
+        <input type="text" id="reg-display-name" class="form-input" placeholder="e.g. John Doe (SOC Analyst)"
+          autocomplete="name" maxlength="50" />
       </div>
       <div class="form-group">
-        <label class="form-label" for="reg-password">Password <span style="font-size: 10px; color: var(--muted);">(min. 6 characters)</span></label>
-        <input type="password" id="reg-password" class="form-input" placeholder="••••••••" autocomplete="new-password" required minlength="6" />
+        <label class="form-label" for="reg-password">Password <span style="font-size: 10px; color: var(--muted);">(min.
+            6 characters)</span></label>
+        <input type="password" id="reg-password" class="form-input" placeholder="••••••••" autocomplete="new-password"
+          required minlength="6" />
       </div>
       <div class="form-group">
         <label class="form-label" for="reg-confirm-password">Confirm Password</label>
-        <input type="password" id="reg-confirm-password" class="form-input" placeholder="••••••••" autocomplete="new-password" required minlength="6" />
+        <input type="password" id="reg-confirm-password" class="form-input" placeholder="••••••••"
+          autocomplete="new-password" required minlength="6" />
       </div>
       <button type="submit" class="submit-btn" id="regSubmitBtn">Create Analyst Account →</button>
     </form>
@@ -352,22 +372,28 @@
       }
     }
 
+    function getApiUrl(path) {
+      const base = (window.THREATNEX_API_BASE || '').replace(/\/$/, '');
+      return base ? `${base}${path}` : path;
+    }
+
     async function getCsrfToken() {
       try {
-        const resp = await fetch('/api/csrf-token', { credentials: 'same-origin', cache: 'no-store' });
+        const resp = await fetch(getApiUrl('/api/csrf-token'), { credentials: 'include', cache: 'no-store' });
         if (resp.ok) {
           const data = await resp.json();
           return data.csrf_token || '';
         }
-      } catch (e) {}
+      } catch (e) { }
       return '';
     }
 
     async function postWithCsrf(url, payload) {
+      const targetUrl = getApiUrl(url);
       let token = await getCsrfToken();
-      let resp = await fetch(url, {
+      let resp = await fetch(targetUrl, {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           'X-CSRF-Token': token
@@ -378,9 +404,9 @@
       let result = await resp.json().catch(() => ({}));
       if (resp.status === 400 && String(result.error || '').toLowerCase().includes('csrf')) {
         token = await getCsrfToken();
-        resp = await fetch(url, {
+        resp = await fetch(targetUrl, {
           method: 'POST',
-          credentials: 'same-origin',
+          credentials: 'include',
           headers: {
             'Content-Type': 'application/json',
             'X-CSRF-Token': token
@@ -500,4 +526,5 @@
     });
   </script>
 </body>
+
 </html>

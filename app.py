@@ -12,7 +12,7 @@ from functools import wraps
 
 import joblib
 import numpy as np
-from flask import Flask, jsonify, request, send_from_directory, session, redirect
+from flask import Flask, Response, jsonify, request, send_from_directory, session, redirect
 
 from train import FEATURES, LABELS, METRICS_PATH, MODEL_PATH, train
 
@@ -77,6 +77,45 @@ app.config['PERMANENT_SESSION_LIFETIME'] = 86400 * 7  # 7 days session lifetime
 from werkzeug.middleware.proxy_fix import ProxyFix
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
+# Runtime telemetry updated strictly by real ML inference and authenticated sensor activity
+_RUNTIME_TELEMETRY = {
+    "last_inference_ms": None,
+    "last_inference_ts": None,
+    "last_sensor_heartbeat_ts": None,
+    "last_sensor_id": None,
+}
+
+
+def _get_allowed_cors_origin():
+    """Return allowed CORS origin if request Origin is permitted by CORS_ORIGINS env var."""
+    origin = request.headers.get("Origin")
+    if not origin:
+        return None
+    raw_allowed = os.getenv("CORS_ORIGINS", os.getenv("ALLOWED_ORIGINS", "")).strip()
+    if not raw_allowed:
+        return None
+    allowed_list = [o.strip() for o in raw_allowed.split(",") if o.strip()]
+    if "*" in allowed_list:
+        return "*"
+    if origin in allowed_list:
+        return origin
+    return None
+
+
+@app.before_request
+def handle_cors_preflight():
+    if request.method == "OPTIONS" and request.path.startswith("/api/"):
+        resp = app.make_default_options_response()
+        allowed_origin = _get_allowed_cors_origin()
+        if allowed_origin:
+            resp.headers["Access-Control-Allow-Origin"] = allowed_origin
+            if allowed_origin != "*":
+                resp.headers["Access-Control-Allow-Credentials"] = "true"
+                resp.headers["Vary"] = "Origin"
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-CSRF-Token, Authorization, X-Sensor-Token"
+        return resp
+
 
 @app.after_request
 def add_security_headers(response):
@@ -84,7 +123,23 @@ def add_security_headers(response):
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
     response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    allowed_origin = _get_allowed_cors_origin()
+    if allowed_origin:
+        response.headers['Access-Control-Allow-Origin'] = allowed_origin
+        if allowed_origin != "*":
+            response.headers['Access-Control-Allow-Credentials'] = 'true'
+            response.headers['Vary'] = 'Origin'
+        response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
+        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-CSRF-Token, Authorization, X-Sensor-Token'
     return response
+
+
+@app.route('/config.js', methods=['GET'])
+def frontend_runtime_config():
+    """Expose optional external backend API base URL from environment variable."""
+    api_base = os.getenv("THREATNEX_API_BASE_URL") or os.getenv("API_BASE_URL") or ""
+    body = f"window.THREATNEX_API_BASE = {json.dumps(api_base.rstrip('/'))};"
+    return Response(body, mimetype="application/javascript", headers={"Cache-Control": "no-store"})
 
 SEVERITY = {
     "normal": "none",
@@ -193,10 +248,16 @@ def init_db():
 
 
 def load_metrics():
-    """Read model metrics saved by train.py."""
+    """Read model metrics saved by train.py and derive aggregate F1 from real per-class values."""
     try:
         with METRICS_FILE.open("r", encoding="utf-8") as file:
-            return json.load(file)
+            data = json.load(file)
+            if isinstance(data, dict) and "weighted_f1" not in data:
+                f1_map = data.get("f1") or {}
+                f1_vals = [float(v) for v in f1_map.values() if isinstance(v, (int, float))]
+                if f1_vals:
+                    data["weighted_f1"] = round(sum(f1_vals) / len(f1_vals), 2)
+            return data
     except (OSError, json.JSONDecodeError):
         return {
             "accuracy": 0.0,
@@ -738,11 +799,16 @@ def classify(features_dict, user_policy=None, return_meta=False):
 
     BF_CLASS_ID = 3
 
+    t_start = time.perf_counter()
+
     if policy_mode == "experimental":
         cand = candidate_model if candidate_model is not None else load_candidate_model()
         if cand is None:
             # Fallback to legacy production model
             probs = model.predict_proba(sample)[0]
+            inference_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+            _RUNTIME_TELEMETRY["last_inference_ms"] = inference_ms
+            _RUNTIME_TELEMETRY["last_inference_ts"] = time.time()
             idx = int(np.argmax(probs))
             label = _resolve_label(model, idx)
             conf = round(float(probs[idx]) * 100, 1)
@@ -751,11 +817,15 @@ def classify(features_dict, user_policy=None, return_meta=False):
                 "model": "model.joblib",
                 "fallback": True,
                 "fallback_reason": "Candidate model not found",
-                "rule": "argmax"
+                "rule": "argmax",
+                "inference_ms": inference_ms,
             }
             return (label, conf, meta) if return_meta else (label, conf)
 
         cand_probs = cand.predict_proba(sample)[0]
+        inference_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+        _RUNTIME_TELEMETRY["last_inference_ms"] = inference_ms
+        _RUNTIME_TELEMETRY["last_inference_ts"] = time.time()
         bf_idx = BF_CLASS_ID
         if hasattr(cand, "classes_") and BF_CLASS_ID in cand.classes_:
             bf_idx = list(cand.classes_).index(BF_CLASS_ID)
@@ -777,13 +847,17 @@ def classify(features_dict, user_policy=None, return_meta=False):
             "threshold": threshold,
             "candidate_bf_prob": round(p_bf, 4),
             "rule": rule,
-            "fallback": False
+            "fallback": False,
+            "inference_ms": inference_ms,
         }
         return (label, conf, meta) if return_meta else (label, conf)
 
     elif policy_mode == "shadow":
         # Production model is authoritative
         prod_probs = model.predict_proba(sample)[0]
+        inference_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+        _RUNTIME_TELEMETRY["last_inference_ms"] = inference_ms
+        _RUNTIME_TELEMETRY["last_inference_ts"] = time.time()
         prod_idx = int(np.argmax(prod_probs))
         auth_label = _resolve_label(model, prod_idx)
         auth_conf = round(float(prod_probs[prod_idx]) * 100, 1)
@@ -824,13 +898,17 @@ def classify(features_dict, user_policy=None, return_meta=False):
             "candidate_bf_prob": round(p_bf, 4),
             "threshold": threshold,
             "diverged": diverged,
-            "candidate_rule": cand_rule
+            "candidate_rule": cand_rule,
+            "inference_ms": inference_ms,
         }
         return (auth_label, auth_conf, meta) if return_meta else (auth_label, auth_conf)
 
     else:
         # Default legacy policy: production model argmax
         probs = model.predict_proba(sample)[0]
+        inference_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+        _RUNTIME_TELEMETRY["last_inference_ms"] = inference_ms
+        _RUNTIME_TELEMETRY["last_inference_ts"] = time.time()
         idx = int(np.argmax(probs))
         label = _resolve_label(model, idx)
         conf = round(float(probs[idx]) * 100, 1)
@@ -838,7 +916,8 @@ def classify(features_dict, user_policy=None, return_meta=False):
             "mode": "legacy",
             "model": "model.joblib",
             "rule": "argmax",
-            "fallback": False
+            "fallback": False,
+            "inference_ms": inference_ms,
         }
         return (label, conf, meta) if return_meta else (label, conf)
 
@@ -885,8 +964,58 @@ def validate_csrf():
         raise ValueError('Invalid CSRF token')
 
 
-def log(src_ip, features, user_policy=None):
-    """Classify traffic and save its event in SQLite with investigation tracking and policy metadata."""
+def _enrich_event_row(row_dict, keep_features=False):
+    """Normalize label, status, and unpack traffic metadata stored in features JSON."""
+    item = dict(row_dict)
+    lbl = str(item.get("label", ""))
+    if lbl.isdigit() and 0 <= int(lbl) < len(LABELS):
+        item["label"] = LABELS[int(lbl)]
+    item["investigation_status"] = item.get("investigation_status") or "new"
+    item["analyst_notes"] = item.get("analyst_notes") or ""
+
+    raw_features = item.get("features")
+    parsed_features = {}
+    if isinstance(raw_features, dict):
+        parsed_features = raw_features
+    elif raw_features:
+        try:
+            parsed_features = json.loads(raw_features)
+        except Exception:
+            parsed_features = {"raw": raw_features}
+
+    meta_block = parsed_features.get("_meta", {}) if isinstance(parsed_features, dict) else {}
+    if not isinstance(meta_block, dict):
+        meta_block = {}
+    policy_block = parsed_features.get("_detection_policy", {}) if isinstance(parsed_features, dict) else {}
+    if not isinstance(policy_block, dict):
+        policy_block = {}
+
+    is_simulated = bool(parsed_features.get("simulated")) or meta_block.get("traffic_source") == "demo_simulated"
+    traffic_source = meta_block.get("traffic_source") or ("demo_simulated" if is_simulated else "manual")
+
+    item["traffic_source"] = traffic_source
+    item["simulated"] = is_simulated
+    item["dst_ip"] = meta_block.get("dst_ip") or parsed_features.get("dst_ip") or None
+    item["protocol"] = meta_block.get("protocol") or parsed_features.get("protocol") or None
+    item["src_port"] = meta_block.get("src_port")
+    item["dst_port"] = meta_block.get("dst_port")
+    item["packet_size"] = meta_block.get("packet_size")
+    item["packet_count"] = meta_block.get("packet_count")
+    item["sensor_id"] = meta_block.get("sensor_id")
+    item["inference_ms"] = meta_block.get("inference_ms") or policy_block.get("inference_ms")
+
+    if keep_features:
+        item["features"] = parsed_features
+        if policy_block:
+            item["detection_policy"] = policy_block
+    else:
+        item.pop("features", None)
+
+    return item
+
+
+def log(src_ip, features, user_policy=None, extra_meta=None):
+    """Classify traffic and save its event in SQLite/PostgreSQL with tracking & traffic metadata."""
     if user_policy is None:
         user_policy = get_user_detection_policy()
     label, confidence, meta = classify(features, user_policy=user_policy, return_meta=True)
@@ -895,6 +1024,15 @@ def log(src_ip, features, user_policy=None):
 
     features_to_store = dict(features)
     features_to_store["_detection_policy"] = meta
+
+    merged_meta = {}
+    if isinstance(features_to_store.get("_meta"), dict):
+        merged_meta.update(features_to_store["_meta"])
+    if isinstance(extra_meta, dict):
+        merged_meta.update({k: v for k, v in extra_meta.items() if v is not None})
+    merged_meta.setdefault("inference_ms", meta.get("inference_ms"))
+    if merged_meta:
+        features_to_store["_meta"] = merged_meta
 
     with get_connection() as connection:
         cursor = connection.execute(
@@ -914,7 +1052,7 @@ def log(src_ip, features, user_policy=None):
         )
         event_id = cursor.lastrowid
 
-    return {
+    result = {
         "id": event_id,
         "src_ip": src_ip,
         "label": label,
@@ -924,8 +1062,9 @@ def log(src_ip, features, user_policy=None):
         "investigation_status": "new",
         "analyst_notes": "",
         "detection_policy": meta,
-        "features": features_to_store
+        "features": features_to_store,
     }
+    return _enrich_event_row(result, keep_features=True)
 
 
 def get_feature_payload(data):
@@ -1016,6 +1155,18 @@ def simulate():
         src_ip = ".".join(
             str(random.randint(1, 254)) for _ in range(4)
         )
+        proto_map = {"normal": "TCP", "dos": "TCP", "probe": "TCP", "brute_force": "TCP"}
+        port_map = {"normal": 443, "dos": 80, "probe": random.choice([22, 80, 443, 8080]), "brute_force": 22}
+        demo_meta = {
+            "traffic_source": "demo_simulated",
+            "simulated": True,
+            "dst_ip": "10.0.0.10",
+            "protocol": proto_map.get(label, "TCP"),
+            "src_port": random.randint(1024, 65000),
+            "dst_port": port_map.get(label, 80),
+            "packet_size": int(features.get("src_bytes", 0) + features.get("dst_bytes", 0)),
+            "packet_count": int(max(1, features.get("count", 1))),
+        }
 
         # Check for request-level policy override if passed
         custom_policy = None
@@ -1034,7 +1185,7 @@ def simulate():
                 thresh_val = 0.35
             custom_policy = {"policy": req_pol, "threshold": thresh_val}
 
-        event = log(src_ip, features, user_policy=custom_policy)
+        event = log(src_ip, features, user_policy=custom_policy, extra_meta=demo_meta)
         event["features"] = features
         event["simulated"] = True
 
@@ -1049,35 +1200,353 @@ def simulate():
         return jsonify({"error": "Simulation failed. Check the server log."}), 500
 
 
+@app.route("/api/demo/generate", methods=["POST"])
+@login_required
+def demo_generate():
+    """Generate explicitly labeled Demo Mode simulated traffic (kept separate from real sensor captures)."""
+    try:
+        validate_csrf()
+        from train import gen_sample
+
+        data = request.get_json(silent=True) or {}
+        mode = str(data.get("mode", "mixed")).strip().lower()
+        try:
+            count = min(max(1, int(data.get("count", 1))), 10)
+        except (ValueError, TypeError):
+            count = 1
+
+        generated = []
+        for _ in range(count):
+            if mode in LABELS:
+                target_label = mode
+            elif mode == "suspicious":
+                target_label = random.choice(["dos", "probe", "brute_force"])
+            else:
+                target_label = random.choices(
+                    list(SIMULATION_WEIGHTS.keys()),
+                    weights=list(SIMULATION_WEIGHTS.values()),
+                    k=1,
+                )[0]
+
+            values = gen_sample(target_label)
+            features = dict(zip(FEATURES, values))
+            features["simulated"] = True
+            features["scenario"] = target_label
+
+            src_ip = f"198.51.100.{random.randint(10, 240)}"
+            dst_port_map = {"normal": random.choice([80, 443, 53]), "dos": 80, "probe": random.choice([21, 22, 80, 443, 3389]), "brute_force": 22}
+            demo_meta = {
+                "traffic_source": "demo_simulated",
+                "simulated": True,
+                "dst_ip": "192.0.2.10",
+                "protocol": "UDP" if dst_port_map.get(target_label) == 53 else "TCP",
+                "src_port": random.randint(1024, 65000),
+                "dst_port": dst_port_map.get(target_label, 80),
+                "packet_size": int(features.get("src_bytes", 0) + features.get("dst_bytes", 0)),
+                "packet_count": int(max(1, features.get("count", 1))),
+            }
+            ev = log(src_ip, features, extra_meta=demo_meta)
+            generated.append(ev)
+
+        return jsonify({
+            "success": True,
+            "simulated": True,
+            "count": len(generated),
+            "events": generated,
+        }), 201
+    except ValueError as err:
+        return jsonify({"error": str(err)}), 400
+    except Exception:
+        app.logger.exception("Demo traffic generation failed")
+        return jsonify({"error": "Demo generation failed."}), 500
+
+
+def _authenticate_sensor_request():
+    """Authenticate external local network sensor via Bearer/X-Sensor-Token or logged-in CSRF session."""
+    configured_key = os.getenv("THREATNEX_SENSOR_KEY") or os.getenv("SENSOR_API_KEY")
+    auth_header = request.headers.get("Authorization", "")
+    bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    header_token = request.headers.get("X-Sensor-Token", "").strip()
+    supplied_token = header_token or bearer_token
+
+    if supplied_token:
+        if not configured_key:
+            return False, (jsonify({"error": "Server sensor key (THREATNEX_SENSOR_KEY) is not configured."}), 503)
+        if secrets.compare_digest(supplied_token, configured_key):
+            return True, None
+        return False, (jsonify({"error": "Invalid sensor authentication token."}), 401)
+
+    if session.get("user_id"):
+        try:
+            validate_csrf()
+            return True, None
+        except ValueError as err:
+            return False, (jsonify({"error": str(err)}), 400)
+
+    return False, (jsonify({"error": "Sensor authentication required. Provide Authorization: Bearer <THREATNEX_SENSOR_KEY>."}), 401)
+
+
+@app.route("/api/sensor/heartbeat", methods=["POST"])
+def sensor_heartbeat():
+    """Record heartbeat from an authenticated local Scapy network sensor."""
+    ok, err_resp = _authenticate_sensor_request()
+    if not ok:
+        return err_resp
+
+    data = request.get_json(silent=True) or {}
+    sensor_id = str(data.get("sensor_id", "local-scapy-sensor")).strip()[:64]
+    _RUNTIME_TELEMETRY["last_sensor_heartbeat_ts"] = time.time()
+    _RUNTIME_TELEMETRY["last_sensor_id"] = sensor_id
+    return jsonify({
+        "success": True,
+        "sensor_id": sensor_id,
+        "timestamp": _RUNTIME_TELEMETRY["last_sensor_heartbeat_ts"],
+    }), 200
+
+
+@app.route("/api/sensor/ingest", methods=["POST"])
+def sensor_ingest():
+    """
+    Ingest live network flow features captured by an authenticated local Scapy sensor,
+    run the trained 12-feature ML classifier, and persist events to PostgreSQL/SQLite.
+    """
+    ok, err_resp = _authenticate_sensor_request()
+    if not ok:
+        return err_resp
+
+    try:
+        data = request.get_json(silent=True)
+        if data is None or not isinstance(data, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+
+        items = data.get("events") if isinstance(data.get("events"), list) else [data]
+        if not items or len(items) > 100:
+            return jsonify({"error": "Provide between 1 and 100 events per batch."}), 400
+
+        sensor_id = str(data.get("sensor_id", "local-scapy-sensor")).strip()[:64]
+        ingested = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                return jsonify({"error": "Each event entry must be a JSON object."}), 400
+
+            features = get_feature_payload(item)
+            src_ip = str(item.get("src_ip", "")).strip()
+            if not src_ip or len(src_ip) > 45:
+                return jsonify({"error": "Each event requires a valid src_ip (1-45 characters)."}), 400
+
+            dst_ip = str(item.get("dst_ip", "")).strip()[:45] or None
+            protocol = str(item.get("protocol", "")).strip().upper()[:16] or None
+
+            def _opt_int(val):
+                if val is None or val == "":
+                    return None
+                try:
+                    return int(val)
+                except (TypeError, ValueError):
+                    return None
+
+            extra_meta = {
+                "traffic_source": "live_sensor",
+                "simulated": False,
+                "dst_ip": dst_ip,
+                "protocol": protocol,
+                "src_port": _opt_int(item.get("src_port")),
+                "dst_port": _opt_int(item.get("dst_port")),
+                "packet_size": _opt_int(item.get("packet_size")),
+                "packet_count": _opt_int(item.get("packet_count")),
+                "sensor_id": str(item.get("sensor_id", sensor_id)).strip()[:64],
+            }
+            stored_event = log(src_ip, features, extra_meta=extra_meta)
+            ingested.append(stored_event)
+
+        _RUNTIME_TELEMETRY["last_sensor_heartbeat_ts"] = time.time()
+        _RUNTIME_TELEMETRY["last_sensor_id"] = sensor_id
+
+        return jsonify({
+            "success": True,
+            "ingested": len(ingested),
+            "events": ingested,
+        }), 201
+    except ValueError as err:
+        return jsonify({"error": str(err)}), 400
+    except Exception:
+        app.logger.exception("Sensor ingest failed")
+        return jsonify({"error": "Sensor ingest failed. Check the server log."}), 500
+
+
+@app.route("/api/stream/events", methods=["GET"])
+@login_required
+def stream_events():
+    """
+    Server-Sent Events (SSE) stream pushing newly recorded traffic events in real time.
+    Bounded cleanly (~18s per connection) so EventSource auto-reconnects seamlessly
+    on both persistent servers and Vercel serverless functions.
+    """
+    try:
+        since_raw = request.args.get("since_id") or request.headers.get("Last-Event-ID") or "0"
+        since_id = max(0, int(since_raw))
+    except (ValueError, TypeError):
+        since_id = 0
+
+    source_filter = request.args.get("source", "all").strip().lower()
+
+    def _event_generator():
+        last_id = since_id
+        deadline = time.time() + 18.0
+        yield f"event: connected\ndata: {json.dumps({'status': 'connected', 'since_id': last_id})}\n\n"
+
+        # If starting fresh (since_id == 0), send latest 20 events immediately
+        if last_id == 0:
+            try:
+                with get_connection() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT id, ts, src_ip, label, severity, confidence, features, investigation_status, analyst_notes
+                        FROM events
+                        ORDER BY id DESC
+                        LIMIT 20
+                        """
+                    ).fetchall()
+                snapshot = []
+                for row in reversed(rows):
+                    enriched = _enrich_event_row(row, keep_features=False)
+                    if source_filter == "real" and enriched.get("simulated"):
+                        continue
+                    if source_filter == "simulated" and not enriched.get("simulated"):
+                        continue
+                    snapshot.append(enriched)
+                    last_id = max(last_id, int(enriched["id"]))
+                yield f"event: snapshot\ndata: {json.dumps({'events': snapshot, 'last_id': last_id})}\n\n"
+            except Exception as exc:
+                yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
+                return
+
+        last_ping = time.time()
+        while time.time() < deadline:
+            try:
+                with get_connection() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT id, ts, src_ip, label, severity, confidence, features, investigation_status, analyst_notes
+                        FROM events
+                        WHERE id > ?
+                        ORDER BY id ASC
+                        LIMIT 50
+                        """,
+                        (last_id,)
+                    ).fetchall()
+                for row in rows:
+                    enriched = _enrich_event_row(row, keep_features=False)
+                    last_id = max(last_id, int(enriched["id"]))
+                    if source_filter == "real" and enriched.get("simulated"):
+                        continue
+                    if source_filter == "simulated" and not enriched.get("simulated"):
+                        continue
+                    yield f"id: {enriched['id']}\nevent: traffic\ndata: {json.dumps(enriched)}\n\n"
+            except Exception as exc:
+                yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
+                break
+
+            if time.time() - last_ping >= 5.0:
+                yield ": ping\n\n"
+                last_ping = time.time()
+            time.sleep(1.0)
+
+    return Response(
+        _event_generator(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
 @app.route("/api/events", methods=["GET"])
 @login_required
 def events():
-    """Return the latest recorded events with investigation metadata."""
+    """Return recorded events with traffic metadata, optional source filtering, and pagination."""
     try:
-        limit = min(int(request.args.get('limit', 20)), 200)
+        limit = min(max(1, int(request.args.get('limit', 20))), 200)
     except (ValueError, TypeError):
         limit = 20
 
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+    except (ValueError, TypeError):
+        page = 1
+
+    paginated = request.args.get('paginated', '').strip().lower() in ('1', 'true', 'yes')
+    source_filter = request.args.get('source', 'all').strip().lower()
+    severity_filter = request.args.get('severity', 'all').strip().lower()
+    label_filter = request.args.get('label', 'all').strip().lower()
+    search_filter = request.args.get('search', '').strip().lower()
+
+    conditions = []
+    params = []
+
+    if label_filter and label_filter != 'all':
+        if label_filter in LABELS:
+            lbl_idx = str(LABELS.index(label_filter))
+            conditions.append("(LOWER(label) = ? OR label = ?)")
+            params.extend([label_filter, lbl_idx])
+        else:
+            conditions.append("LOWER(label) = ?")
+            params.append(label_filter)
+
+    if severity_filter and severity_filter != 'all':
+        if severity_filter in ('normal', 'none', 'info'):
+            conditions.append("LOWER(severity) IN ('none', 'normal', 'info')")
+        else:
+            conditions.append("LOWER(severity) = ?")
+            params.append(severity_filter)
+
+    if search_filter:
+        conditions.append("(LOWER(src_ip) LIKE LOWER(?) OR LOWER(label) LIKE LOWER(?) OR LOWER(severity) LIKE LOWER(?))")
+        params.extend([f"%{search_filter}%", f"%{search_filter}%", f"%{search_filter}%"])
+
+    if source_filter == 'real':
+        conditions.append("(features IS NULL OR (features NOT LIKE ? AND features NOT LIKE ?))")
+        params.extend(['%"simulated": true%', '%"traffic_source": "demo_simulated"%'])
+    elif source_filter == 'simulated':
+        conditions.append("(features LIKE ? OR features LIKE ?)")
+        params.extend(['%"simulated": true%', '%"traffic_source": "demo_simulated"%'])
+
+    where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+    offset = (page - 1) * limit
+
     with get_connection() as connection:
+        total_count = None
+        if paginated:
+            total_count = connection.execute(
+                f"SELECT COUNT(*) AS total FROM events{where_clause}",
+                params
+            ).fetchone()["total"]
+
         rows = connection.execute(
-            """
-            SELECT id, ts, src_ip, label, severity, confidence, investigation_status, analyst_notes
+            f"""
+            SELECT id, ts, src_ip, label, severity, confidence, features, investigation_status, analyst_notes
             FROM events
+            {where_clause}
             ORDER BY id DESC
-            LIMIT ?
+            LIMIT ? OFFSET ?
             """,
-            (limit,)
+            params + [limit, offset]
         ).fetchall()
 
-    results = []
-    for row in rows:
-        item = dict(row)
-        lbl = str(item.get("label", ""))
-        if lbl.isdigit() and 0 <= int(lbl) < len(LABELS):
-            item["label"] = LABELS[int(lbl)]
-        item["investigation_status"] = item.get("investigation_status") or "new"
-        item["analyst_notes"] = item.get("analyst_notes") or ""
-        results.append(item)
+    results = [_enrich_event_row(row, keep_features=False) for row in rows]
+
+    if paginated:
+        total_pages = (total_count + limit - 1) // limit if limit > 0 else 1
+        return jsonify({
+            "events": results,
+            "total": total_count,
+            "page": page,
+            "limit": limit,
+            "total_pages": total_pages,
+        })
 
     return jsonify(results)
 
@@ -1099,25 +1568,7 @@ def get_event_details(event_id):
     if not row:
         return jsonify({"error": "Event not found"}), 404
 
-    item = dict(row)
-    lbl = str(item.get("label", ""))
-    if lbl.isdigit() and 0 <= int(lbl) < len(LABELS):
-        item["label"] = LABELS[int(lbl)]
-    item["investigation_status"] = item.get("investigation_status") or "new"
-    item["analyst_notes"] = item.get("analyst_notes") or ""
-
-    raw_features = item.get("features")
-    parsed_features = {}
-    if raw_features:
-        try:
-            parsed_features = json.loads(raw_features)
-        except Exception:
-            parsed_features = {"raw": raw_features}
-    item["features"] = parsed_features
-    if isinstance(parsed_features, dict) and "_detection_policy" in parsed_features:
-        item["detection_policy"] = parsed_features["_detection_policy"]
-
-    return jsonify(item)
+    return jsonify(_enrich_event_row(row, keep_features=True))
 
 
 @app.route("/api/stats", methods=["GET"])
@@ -1203,6 +1654,35 @@ def stats():
             """
         ).fetchall()
 
+        feature_rows = connection.execute(
+            "SELECT features FROM events ORDER BY id DESC LIMIT 500"
+        ).fetchall()
+
+    source_counts = {"live_sensor": 0, "demo_simulated": 0, "manual": 0}
+    protocol_counts = {}
+    total_packets = 0
+    latest_db_inference_ms = None
+    for fr in feature_rows:
+        try:
+            f_obj = json.loads(fr["features"]) if fr["features"] else {}
+        except Exception:
+            f_obj = {}
+        if not isinstance(f_obj, dict):
+            continue
+        meta_b = f_obj.get("_meta") if isinstance(f_obj.get("_meta"), dict) else {}
+        pol_b = f_obj.get("_detection_policy") if isinstance(f_obj.get("_detection_policy"), dict) else {}
+        is_sim = bool(f_obj.get("simulated")) or meta_b.get("traffic_source") == "demo_simulated"
+        src_kind = meta_b.get("traffic_source") or ("demo_simulated" if is_sim else "manual")
+        source_counts[src_kind] = source_counts.get(src_kind, 0) + 1
+        proto = meta_b.get("protocol")
+        if proto:
+            protocol_counts[proto] = protocol_counts.get(proto, 0) + 1
+        pkt_cnt = meta_b.get("packet_count")
+        if isinstance(pkt_cnt, (int, float)):
+            total_packets += int(pkt_cnt)
+        if latest_db_inference_ms is None:
+            latest_db_inference_ms = meta_b.get("inference_ms") or pol_b.get("inference_ms")
+
     counts = {label: 0 for label in LABELS}
     for row in count_rows:
         lbl = str(row["label"])
@@ -1259,6 +1739,11 @@ def stats():
     threats = threat_row["threats"]
     critical_count = severities.get("critical", 0) + severities.get("high", 0)
 
+    pg_active = is_postgres_enabled()
+    last_inf_ms = _RUNTIME_TELEMETRY.get("last_inference_ms")
+    if last_inf_ms is None:
+        last_inf_ms = latest_db_inference_ms
+
     return jsonify(
         {
             "counts": counts,
@@ -1273,6 +1758,21 @@ def stats():
             "priority_alerts": priority_alerts,
             "timeline": timeline,
             "metrics": load_metrics(),
+            "source_counts": source_counts,
+            "protocol_counts": protocol_counts,
+            "total_packets": total_packets,
+            "last_inference_ms": last_inf_ms,
+            "last_inference_ts": _RUNTIME_TELEMETRY.get("last_inference_ts"),
+            "database_engine": "PostgreSQL" if pg_active else "SQLite3",
+            "database_persistent": True if (pg_active or not os.getenv("VERCEL")) else False,
+            "sensor": {
+                "last_heartbeat_ts": _RUNTIME_TELEMETRY.get("last_sensor_heartbeat_ts"),
+                "sensor_id": _RUNTIME_TELEMETRY.get("last_sensor_id"),
+                "active": bool(
+                    _RUNTIME_TELEMETRY.get("last_sensor_heartbeat_ts")
+                    and (time.time() - _RUNTIME_TELEMETRY["last_sensor_heartbeat_ts"] < 60)
+                ),
+            },
         }
     )
 
@@ -2857,7 +3357,7 @@ def query_events():
 
         offset = (page - 1) * page_size
         data_query = f"""
-            SELECT id, ts, src_ip, label, severity, confidence, investigation_status, analyst_notes, updated_at
+            SELECT id, ts, src_ip, label, severity, confidence, features, investigation_status, analyst_notes, updated_at
             FROM events
             {where_clause}
             ORDER BY {sort_col} {sort_dir}
@@ -2865,15 +3365,7 @@ def query_events():
         """
         rows = conn.execute(data_query, params + [page_size, offset]).fetchall()
 
-    results = []
-    for r in rows:
-        item = dict(r)
-        lbl = str(item.get("label", ""))
-        if lbl.isdigit() and 0 <= int(lbl) < len(LABELS):
-            item["label"] = LABELS[int(lbl)]
-        item["investigation_status"] = item.get("investigation_status") or "new"
-        item["analyst_notes"] = item.get("analyst_notes") or ""
-        results.append(item)
+    results = [_enrich_event_row(r, keep_features=False) for r in rows]
 
     total_pages = (total_count + page_size - 1) // page_size if page_size > 0 else 1
 
@@ -2987,11 +3479,15 @@ def health_check():
     """Verify application, database connectivity, and ML engine state."""
     db_ok = False
     event_count = 0
+    db_latency_ms = None
+    pg_active = is_postgres_enabled()
+    t_db = time.perf_counter()
     try:
         with get_connection() as conn:
             row = conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()
             event_count = row["c"] if row else 0
             db_ok = True
+            db_latency_ms = round((time.perf_counter() - t_db) * 1000.0, 2)
     except Exception as e:
         app.logger.warning(f"Database health check error: {e}")
 
@@ -3004,20 +3500,33 @@ def health_check():
     except Exception:
         pass
 
+    sensor_hb = _RUNTIME_TELEMETRY.get("last_sensor_heartbeat_ts")
+    sensor_active = bool(sensor_hb and (time.time() - sensor_hb < 60))
+
     return jsonify({
         "status": "healthy" if (db_ok and model_ready) else "degraded",
         "app": "operational",
         "database": {
             "status": "connected" if db_ok else "disconnected",
+            "engine": "PostgreSQL" if pg_active else "SQLite3",
+            "persistent": True if (pg_active or not os.getenv("VERCEL")) else False,
+            "latency_ms": db_latency_ms,
             "event_count": event_count
         },
         "model": {
             "status": "ready" if model_ready else "not_loaded",
             "type": "RandomForestClassifier",
             "classes": model_classes,
-            "feature_count": len(FEATURES)
+            "feature_count": len(FEATURES),
+            "last_inference_ms": _RUNTIME_TELEMETRY.get("last_inference_ms"),
+            "last_inference_ts": _RUNTIME_TELEMETRY.get("last_inference_ts"),
         },
-        "engine_mode": "Machine Learning inference on 12 NSL-KDD network features (simulated/ingested traffic; no live packet capture driver)",
+        "sensor": {
+            "active": sensor_active,
+            "sensor_id": _RUNTIME_TELEMETRY.get("last_sensor_id"),
+            "last_heartbeat_ts": sensor_hb,
+        },
+        "engine_mode": "ML inference on 12 NSL-KDD features (supports authenticated Scapy local sensor + Demo Mode)",
         "timestamp": time.time()
     }), 200
 
