@@ -395,7 +395,7 @@ function showToast(message, type = "success", forceChime = false) {
    NAVIGATION
    ========================================================= */
 
-function navigateTo(pageName) {
+function navigateTo(pageName, options = {}) {
   const validPages = [
     "overview",
     "threats",
@@ -461,7 +461,9 @@ function navigateTo(pageName) {
 
   if (pageName === "query") {
     loadSavedQueries();
-    runQuery();
+    if (!options.skipQuery) {
+      runQuery();
+    }
   }
 
   if (pageName === "investigations") {
@@ -2895,6 +2897,7 @@ const queryState = {
   totalPages: 1,
   selectedIds: new Set()
 };
+let activeQuerySeq = 0;
 
 function getFormQueryParams() {
   const q = $("#query-search")?.value?.trim() || "";
@@ -2969,6 +2972,7 @@ function renderActiveChips() {
 }
 
 async function runQuery() {
+  const reqSeq = ++activeQuerySeq;
   const btn = $("#run-query");
   if (btn) { btn.disabled = true; btn.textContent = "Hunting..."; }
 
@@ -2985,28 +2989,36 @@ async function runQuery() {
     });
 
     const pageSizeSelect = $("#query-page-size");
-    const pageSize = pageSizeSelect ? parseInt(pageSizeSelect.value, 10) : 20;
+    const parsedPageSize = pageSizeSelect ? parseInt(pageSizeSelect.value, 10) : 20;
+    const pageSize = Number.isFinite(parsedPageSize) && parsedPageSize > 0 ? parsedPageSize : 20;
     queryState.pageSize = pageSize;
 
     urlParams.set("page", queryState.page);
     urlParams.set("page_size", pageSize);
 
     const data = await apiRequest(`/api/query?${urlParams.toString()}`);
+    if (reqSeq !== activeQuerySeq) return;
 
-    const results = data.results || (Array.isArray(data) ? data : []);
-    const total = data.total !== undefined ? data.total : results.length;
-    const totalPages = data.total_pages || Math.ceil(total / pageSize) || 1;
+    const results = Array.isArray(data.results)
+      ? data.results
+      : (Array.isArray(data.events) ? data.events : (Array.isArray(data) ? data : []));
+    const total = Number(data.total ?? data.count ?? results.length) || 0;
+    const totalPages = Number(data.total_pages) || Math.ceil(total / pageSize) || 1;
 
     queryState.total = total;
     queryState.totalPages = totalPages;
 
     renderQueryResults(results, total, queryState.page, pageSize, totalPages);
   } catch (err) {
+    if (reqSeq !== activeQuerySeq) return;
     console.error("Query failed:", err);
     showToast(`Threat hunting query failed: ${err.message}`, "error");
     renderQueryResults([], 0, 1, 20, 1);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "⌕ Run Query"; }
+    if (reqSeq === activeQuerySeq && btn) {
+      btn.disabled = false;
+      btn.textContent = "⌕ Run Query";
+    }
   }
 }
 
@@ -3125,18 +3137,20 @@ function applyQueryPreset(presetName) {
     btn.classList.toggle("active", btn.dataset.preset === presetName);
   });
 
-  if (presetName === "critical_high") {
-    $("#query-severity").value = "critical";
+  if (presetName === "threats") {
+    if ($("#query-label")) $("#query-label").value = "threats";
+  } else if (presetName === "critical_high") {
+    if ($("#query-severity")) $("#query-severity").value = "critical,high";
   } else if (presetName === "recent_threats") {
-    $("#query-time-preset").value = "24h";
+    if ($("#query-time-preset")) $("#query-time-preset").value = "24h";
   } else if (presetName === "needs_investigation") {
-    $("#query-status").value = "new";
+    if ($("#query-status")) $("#query-status").value = "new";
   } else if (presetName === "low_conf") {
-    $("#query-max-conf").value = "70";
+    if ($("#query-max-conf")) $("#query-max-conf").value = "70";
   } else if (presetName === "false_positives") {
-    $("#query-status").value = "false_positive";
+    if ($("#query-status")) $("#query-status").value = "false_positive";
   } else if (presetName === "normal") {
-    $("#query-label").value = "normal";
+    if ($("#query-label")) $("#query-label").value = "normal";
   }
 
   queryState.page = 1;
@@ -3604,7 +3618,7 @@ function setupEventListeners() {
   $$(".clickable-stat[data-nav-query]").forEach(card => {
     card.addEventListener("click", () => {
       const filter = card.dataset.navQuery;
-      navigateTo("query");
+      navigateTo("query", { skipQuery: true });
       applyQueryPreset(filter);
     });
   });
@@ -3613,9 +3627,9 @@ function setupEventListeners() {
     const legendItem = e.target.closest(".clickable-legend");
     if (legendItem) {
       const lbl = legendItem.dataset.label;
-      navigateTo("query");
+      navigateTo("query", { skipQuery: true });
       clearQuery(false);
-      $("#query-label").value = lbl;
+      if ($("#query-label")) $("#query-label").value = lbl;
       runQuery();
       return;
     }
@@ -3623,9 +3637,9 @@ function setupEventListeners() {
     const sevItem = e.target.closest(".severity-bar-item");
     if (sevItem) {
       const sev = sevItem.dataset.sev;
-      navigateTo("query");
+      navigateTo("query", { skipQuery: true });
       clearQuery(false);
-      $("#query-severity").value = sev;
+      if ($("#query-severity")) $("#query-severity").value = sev;
       runQuery();
       return;
     }
@@ -3682,9 +3696,11 @@ async function initializeApp() {
   await checkSystemHealth();
   await loadUserInfo();
 
-  // Navigate to preferred landing page if no specific hash is set
+  // Navigate to hash or preferred landing page
   const hash = window.location.hash ? window.location.hash.replace("#", "").trim() : "";
-  if (!hash && state.savedSettings?.default_landing_page && state.savedSettings.default_landing_page !== "dashboard") {
+  if (hash) {
+    navigateTo(hash);
+  } else if (state.savedSettings?.default_landing_page && state.savedSettings.default_landing_page !== "dashboard") {
     navigateTo(state.savedSettings.default_landing_page);
   }
 

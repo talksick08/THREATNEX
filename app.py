@@ -2776,19 +2776,32 @@ def query_events():
     params = []
 
     if src_ip:
-        conditions.append("src_ip LIKE ?")
+        conditions.append("LOWER(src_ip) LIKE LOWER(?)")
         params.append(f"%{src_ip}%")
     if label and label != 'all':
-        conditions.append("label = ?")
-        params.append(label)
+        if label == 'threats':
+            conditions.append("(LOWER(label) != 'normal' AND label != '0')")
+        elif label in LABELS:
+            lbl_idx = str(LABELS.index(label))
+            conditions.append("(LOWER(label) = ? OR label = ?)")
+            params.extend([label, lbl_idx])
+        else:
+            conditions.append("LOWER(label) = ?")
+            params.append(label)
     if severity and severity != 'all':
-        conditions.append("severity = ?")
-        params.append(severity)
+        sev_values = [s.strip() for s in severity.split(',') if s.strip() and s.strip() != 'all']
+        if len(sev_values) == 1:
+            conditions.append("LOWER(severity) = ?")
+            params.append(sev_values[0])
+        elif len(sev_values) > 1:
+            placeholders = ', '.join('?' for _ in sev_values)
+            conditions.append(f"LOWER(severity) IN ({placeholders})")
+            params.extend(sev_values)
     if status and status != 'all':
-        conditions.append("investigation_status = ?")
+        conditions.append("LOWER(COALESCE(investigation_status, 'new')) = ?")
         params.append(status)
     if q:
-        conditions.append("(src_ip LIKE ? OR label LIKE ? OR severity LIKE ? OR analyst_notes LIKE ?)")
+        conditions.append("(LOWER(src_ip) LIKE LOWER(?) OR LOWER(label) LIKE LOWER(?) OR LOWER(severity) LIKE LOWER(?) OR LOWER(COALESCE(analyst_notes, '')) LIKE LOWER(?))")
         params.extend([f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"])
 
     if min_conf is not None and min_conf != '':
